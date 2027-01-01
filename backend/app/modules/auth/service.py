@@ -8,6 +8,8 @@ from app.core.security import hash_password, verify_password
 from app.modules.audit.service import record_audit_log
 from app.modules.auth.models import User
 from app.modules.auth.schemas import UserCreateRequest
+from app.modules.fleet.models import Driver
+from app.modules.shipments.models import Assignment
 
 
 class DuplicateEmailError(Exception):
@@ -20,6 +22,10 @@ class UserNotFoundError(Exception):
 
 class SelfDeactivationError(Exception):
     """Raised when an ADMIN attempts to deactivate their own account."""
+
+
+class UserConflictError(Exception):
+    """Raised when deactivating a user conflicts with an active assignment."""
 
 
 def normalize_email(email: str) -> str:
@@ -43,6 +49,20 @@ def authenticate_user(db: Session, email: str, password: str) -> User | None:
     if not user.is_active or user.organization is None or not user.organization.is_active:
         return None
     return user
+
+
+def record_login_success(db: Session, user: User) -> None:
+    """Record a LOGIN_SUCCESS audit log entry and commit."""
+    record_audit_log(
+        db,
+        organization_id=user.organization_id,
+        actor_user_id=user.id,
+        action="LOGIN_SUCCESS",
+        resource_type="USER",
+        resource_id=user.id,
+        metadata={"role": user.role.value},
+    )
+    db.commit()
 
 
 def create_user(
@@ -129,7 +149,35 @@ def deactivate_user(
     if target_user_id == acting_user_id:
         raise SelfDeactivationError("Administrators cannot deactivate their own account.")
 
-    user = get_user_by_id(db, organization_id=organization_id, user_id=target_user_id)
+    user = db.scalar(
+        select(User)
+        .where(
+            User.id == target_user_id,
+            User.organization_id == organization_id,
+        )
+        .with_for_update()
+    )
+    if user is None:
+        raise UserNotFoundError("User not found.")
+
+    active_assignment_id = db.scalar(
+        select(Assignment.id)
+        .join(
+            Driver,
+            (Driver.id == Assignment.driver_id)
+            & (Driver.organization_id == Assignment.organization_id),
+        )
+        .where(
+            Driver.organization_id == organization_id,
+            Driver.user_id == user.id,
+            Assignment.released_at.is_(None),
+        )
+    )
+    if active_assignment_id is not None:
+        raise UserConflictError(
+            "Cannot deactivate user while their linked driver profile has an active assignment."
+        )
+
     user.is_active = False
     record_audit_log(
         db,

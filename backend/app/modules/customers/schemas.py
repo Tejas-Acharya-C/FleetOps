@@ -25,6 +25,13 @@ class CustomerCreateRequest(BaseModel):
     country: str | None = Field(default=None, max_length=100)
     is_active: bool = True
 
+    @field_validator("company_name", mode="before")
+    @classmethod
+    def strip_company_name(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip()
+        return value
+
     @field_validator("email", mode="before")
     @classmethod
     def normalize_email(cls, value: object) -> object:
@@ -44,6 +51,13 @@ class CustomerUpdateRequest(BaseModel):
     postal_code: str | None = Field(default=None, max_length=32)
     country: str | None = Field(default=None, max_length=100)
     is_active: bool | None = None
+
+    @field_validator("company_name", mode="before")
+    @classmethod
+    def strip_company_name(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip()
+        return value
 
     @field_validator("email", mode="before")
     @classmethod

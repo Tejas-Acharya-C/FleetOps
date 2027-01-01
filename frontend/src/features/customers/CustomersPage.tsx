@@ -6,12 +6,16 @@ import {
   listCustomers,
   updateCustomer,
 } from "../../api/customers";
+import { PaginationControls } from "../../components/ui/PaginationControls";
 import { StatusBadge } from "../../components/ui/StatusBadge";
 import type { Customer } from "../../types/api";
+
+const PAGE_SIZE = 20;
 
 export function CustomersPage() {
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [activeFilter, setActiveFilter] = useState<string>("");
+  const [skip, setSkip] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
@@ -21,7 +25,12 @@ export function CustomersPage() {
   const [contactPerson, setContactPerson] = useState("");
   const [email, setEmail] = useState("");
   const [phone, setPhone] = useState("");
+  const [addressLine, setAddressLine] = useState("");
   const [city, setCity] = useState("");
+  const [stateVal, setStateVal] = useState("");
+  const [postalCode, setPostalCode] = useState("");
+  const [country, setCountry] = useState("");
+  const [deactivatingId, setDeactivatingId] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
   const loadData = useCallback(async () => {
@@ -30,7 +39,8 @@ export function CustomersPage() {
     try {
       setCustomers(
         await listCustomers({
-          limit: 100,
+          skip,
+          limit: PAGE_SIZE,
           is_active: activeFilter === "" ? undefined : activeFilter === "true",
         }),
       );
@@ -39,7 +49,7 @@ export function CustomersPage() {
     } finally {
       setLoading(false);
     }
-  }, [activeFilter]);
+  }, [activeFilter, skip]);
 
   useEffect(() => {
     void loadData();
@@ -51,7 +61,11 @@ export function CustomersPage() {
     setContactPerson("");
     setEmail("");
     setPhone("");
+    setAddressLine("");
     setCity("");
+    setStateVal("");
+    setPostalCode("");
+    setCountry("");
   }
 
   function startEdit(c: Customer) {
@@ -60,7 +74,11 @@ export function CustomersPage() {
     setContactPerson(c.contact_person ?? "");
     setEmail(c.email ?? "");
     setPhone(c.phone ?? "");
+    setAddressLine(c.address_line ?? "");
     setCity(c.city ?? "");
+    setStateVal(c.state ?? "");
+    setPostalCode(c.postal_code ?? "");
+    setCountry(c.country ?? "");
   }
 
   async function handleSubmit(e: FormEvent) {
@@ -74,7 +92,11 @@ export function CustomersPage() {
         contact_person: contactPerson.trim() || null,
         email: email.trim() || null,
         phone: phone.trim() || null,
+        address_line: addressLine.trim() || null,
         city: city.trim() || null,
+        state: stateVal.trim() || null,
+        postal_code: postalCode.trim() || null,
+        country: country.trim() || null,
       };
       if (editingId) {
         await updateCustomer(editingId, payload);
@@ -96,12 +118,15 @@ export function CustomersPage() {
     if (!window.confirm(`Deactivate customer ${c.company_name}?`)) return;
     setError(null);
     setSuccess(null);
+    setDeactivatingId(c.id);
     try {
       await deactivateCustomer(c.id);
       setSuccess(`Customer ${c.company_name} deactivated.`);
       await loadData();
     } catch (err) {
       setError(err instanceof ApiError ? err.detail : "Failed to deactivate customer.");
+    } finally {
+      setDeactivatingId(null);
     }
   }
 
@@ -134,8 +159,24 @@ export function CustomersPage() {
             <input id="c-phone" value={phone} onChange={(e) => setPhone(e.target.value)} />
           </div>
           <div className="field">
+            <label htmlFor="c-address">Address Line</label>
+            <input id="c-address" value={addressLine} onChange={(e) => setAddressLine(e.target.value)} />
+          </div>
+          <div className="field">
             <label htmlFor="c-city">City</label>
             <input id="c-city" value={city} onChange={(e) => setCity(e.target.value)} />
+          </div>
+          <div className="field">
+            <label htmlFor="c-state">State</label>
+            <input id="c-state" value={stateVal} onChange={(e) => setStateVal(e.target.value)} />
+          </div>
+          <div className="field">
+            <label htmlFor="c-postal">Postal Code</label>
+            <input id="c-postal" value={postalCode} onChange={(e) => setPostalCode(e.target.value)} />
+          </div>
+          <div className="field">
+            <label htmlFor="c-country">Country</label>
+            <input id="c-country" value={country} onChange={(e) => setCountry(e.target.value)} />
           </div>
           <div className="actions-row" style={{ alignItems: "flex-end" }}>
             <button type="submit" className="btn btn-primary" disabled={submitting}>
@@ -153,7 +194,13 @@ export function CustomersPage() {
       <div className="card">
         <div className="page-header" style={{ marginBottom: 12 }}>
           <h3 style={{ margin: 0 }}>Customer Directory ({customers.length})</h3>
-          <select value={activeFilter} onChange={(e) => setActiveFilter(e.target.value)}>
+          <select
+            value={activeFilter}
+            onChange={(e) => {
+              setSkip(0);
+              setActiveFilter(e.target.value);
+            }}
+          >
             <option value="">All customers</option>
             <option value="true">Active only</option>
             <option value="false">Inactive only</option>
@@ -198,9 +245,10 @@ export function CustomersPage() {
                           <button
                             type="button"
                             className="btn btn-danger btn-sm"
+                            disabled={deactivatingId === c.id}
                             onClick={() => void handleDeactivate(c)}
                           >
-                            Deactivate
+                            {deactivatingId === c.id ? "Deactivating..." : "Deactivate"}
                           </button>
                         )}
                       </div>
@@ -211,6 +259,12 @@ export function CustomersPage() {
             </table>
           </div>
         )}
+        <PaginationControls
+          skip={skip}
+          pageSize={PAGE_SIZE}
+          itemCount={customers.length}
+          onPageChange={setSkip}
+        />
       </div>
     </div>
   );

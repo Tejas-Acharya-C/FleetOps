@@ -5,7 +5,6 @@ from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.core.security import create_access_token
-from app.modules.audit.service import record_audit_log
 from app.modules.auth import service
 from app.modules.auth.dependencies import (
     get_current_organization_id,
@@ -35,16 +34,7 @@ def login(payload: LoginRequest, db: Session = Depends(get_db)) -> TokenResponse
             headers={"WWW-Authenticate": "Bearer"},
         )
     token = create_access_token(subject=user.id)
-    record_audit_log(
-        db,
-        organization_id=user.organization_id,
-        actor_user_id=user.id,
-        action="LOGIN_SUCCESS",
-        resource_type="USER",
-        resource_id=user.id,
-        metadata={"role": user.role.value},
-    )
-    db.commit()
+    service.record_login_success(db, user)
     return TokenResponse(access_token=token)
 
 
@@ -139,6 +129,11 @@ def deactivate_user(
     except service.SelfDeactivationError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+    except service.UserConflictError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
             detail=str(exc),
         ) from exc
     except service.UserNotFoundError as exc:

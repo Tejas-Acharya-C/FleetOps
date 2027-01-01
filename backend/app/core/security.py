@@ -7,11 +7,9 @@ from argon2 import PasswordHasher
 from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatchError
 from jwt import InvalidTokenError
 
-from app.core.config import get_settings
+from app.core.config import SUPPORTED_JWT_ALGORITHMS, get_settings
 
 _password_hasher = PasswordHasher()
-
-SUPPORTED_JWT_ALGORITHMS = {"HS256", "HS384", "HS512"}
 
 
 def hash_password(password: str) -> str:

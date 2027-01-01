@@ -24,6 +24,12 @@ def _normalize_reference(value: object) -> object:
     return value
 
 
+def _strip_text(value: object) -> object:
+    if isinstance(value, str):
+        return value.strip()
+    return value
+
+
 class ShipmentCreateRequest(BaseModel):
     """Payload to create a shipment in CREATED status."""
 
@@ -32,7 +38,14 @@ class ShipmentCreateRequest(BaseModel):
     description: str | None = Field(default=None, max_length=2000)
     origin_address: str = Field(min_length=1, max_length=500)
     destination_address: str = Field(min_length=1, max_length=500)
-    weight_kg: Decimal | None = Field(default=None, gt=0)
+    weight_kg: Decimal | None = Field(
+        default=None, gt=0, max_digits=10, decimal_places=2
+    )
+
+    @field_validator("origin_address", "destination_address", mode="before")
+    @classmethod
+    def strip_required_addresses(cls, value: object) -> object:
+        return _strip_text(value)
 
     @field_validator("reference_number", mode="before")
     @classmethod
@@ -46,7 +59,14 @@ class ShipmentUpdateRequest(BaseModel):
     description: str | None = Field(default=None, max_length=2000)
     origin_address: str | None = Field(default=None, min_length=1, max_length=500)
     destination_address: str | None = Field(default=None, min_length=1, max_length=500)
-    weight_kg: Decimal | None = Field(default=None, gt=0)
+    weight_kg: Decimal | None = Field(
+        default=None, gt=0, max_digits=10, decimal_places=2
+    )
+
+    @field_validator("origin_address", "destination_address", mode="before")
+    @classmethod
+    def strip_required_addresses(cls, value: object) -> object:
+        return _strip_text(value)
 
 
 class DispatchRequest(BaseModel):

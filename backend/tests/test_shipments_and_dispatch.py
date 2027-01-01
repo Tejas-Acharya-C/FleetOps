@@ -400,3 +400,164 @@ def test_dispatch_transaction_rolls_back_atomically_on_failure(
     assert refreshed is not None and refreshed.status == ShipmentStatus.READY_FOR_DISPATCH
     assert db_session.scalars(select(Assignment).where(Assignment.shipment_id == shipment.id)).all() == []
     assert db_session.scalars(select(ShipmentEvent).where(ShipmentEvent.shipment_id == shipment.id)).all() == []
+
+
+def test_driver_account_linking_and_dispatch_eligibility_guards(
+    client: TestClient, db_session: Session
+) -> None:
+    data = _seed_dispatch_actors(db_session)
+    org = data["org"]
+    admin = data["admin"]
+    dispatcher = data["dispatcher"]
+    customer = data["customer"]
+    vehicle = data["vehicle"]
+    headers = auth_headers(admin)
+
+    # 1. Linking a DISPATCHER user to a driver profile is rejected (409)
+    assert (
+        client.post(
+            "/api/v1/drivers",
+            headers=headers,
+            json={
+                "full_name": "Bad Role Link",
+                "license_number": "DL-BADROLE",
+                "user_id": str(dispatcher.id),
+            },
+        ).status_code
+        == 409
+    )
+
+    # 2. Linking an inactive DRIVER user is rejected (409)
+    inactive_drv_user = User(
+        organization_id=org.id,
+        full_name="Inactive Drv",
+        email="inact_drv@alpha.com",
+        password_hash=admin.password_hash,
+        role=UserRole.DRIVER,
+        is_active=False,
+    )
+    db_session.add(inactive_drv_user)
+    db_session.commit()
+    assert (
+        client.post(
+            "/api/v1/drivers",
+            headers=headers,
+            json={
+                "full_name": "Inactive Link",
+                "license_number": "DL-INACTLINK",
+                "user_id": str(inactive_drv_user.id),
+            },
+        ).status_code
+        == 409
+    )
+
+    # 3. Unlinked driver profile can be created, but cannot be dispatched (409)
+    unlinked_drv = client.post(
+        "/api/v1/drivers",
+        headers=headers,
+        json={"full_name": "Unlinked Driver", "license_number": "DL-UNLINKED"},
+    ).json()
+    shp = client.post(
+        "/api/v1/shipments",
+        headers=headers,
+        json={
+            "customer_id": str(customer.id),
+            "reference_number": "SHP-GUARD-1",
+            "origin_address": "A",
+            "destination_address": "B",
+        },
+    ).json()
+    client.post(f"/api/v1/shipments/{shp['id']}/ready-for-dispatch", headers=headers)
+    assert (
+        client.post(
+            f"/api/v1/shipments/{shp['id']}/assign",
+            headers=headers,
+            json={"driver_id": unlinked_drv["id"], "vehicle_id": str(vehicle.id)},
+        ).status_code
+        == 409
+    )
+
+    # 4. Deactivating the linked DRIVER user blocks dispatch (409)
+    data["driver_user"].is_active = False
+    db_session.commit()
+    assert (
+        client.post(
+            f"/api/v1/shipments/{shp['id']}/assign",
+            headers=headers,
+            json={"driver_id": str(data["driver"].id), "vehicle_id": str(vehicle.id)},
+        ).status_code
+        == 409
+    )
+
+    # 5. Another DRIVER in the same org cannot see a shipment assigned to Driver A
+    data["driver_user"].is_active = True
+    other_drv_user = User(
+        organization_id=org.id,
+        full_name="Other Drv",
+        email="other_drv@alpha.com",
+        password_hash=admin.password_hash,
+        role=UserRole.DRIVER,
+        is_active=True,
+    )
+    db_session.add(other_drv_user)
+    db_session.flush()
+    db_session.add(
+        Driver(
+            organization_id=org.id,
+            user_id=other_drv_user.id,
+            full_name="Other Drv Profile",
+            license_number="DL-OTHER",
+            employment_status=DriverEmploymentStatus.ACTIVE,
+        )
+    )
+    db_session.commit()
+
+    assert (
+        client.post(
+            f"/api/v1/shipments/{shp['id']}/assign",
+            headers=headers,
+            json={"driver_id": str(data["driver"].id), "vehicle_id": str(vehicle.id)},
+        ).status_code
+        == 200
+    )
+    assert len(client.get("/api/v1/shipments", headers=auth_headers(data["driver_user"])).json()) == 1
+    assert client.get("/api/v1/shipments", headers=auth_headers(other_drv_user)).json() == []
+    assert client.get(f"/api/v1/shipments/{shp['id']}", headers=auth_headers(other_drv_user)).status_code == 404
+
+    # 6. After assignment release, Driver A no longer sees the shipment
+    assert client.post(f"/api/v1/shipments/{shp['id']}/release", headers=headers).status_code == 200
+    assert client.get("/api/v1/shipments", headers=auth_headers(data["driver_user"])).json() == []
+    assert client.get(f"/api/v1/shipments/{shp['id']}", headers=auth_headers(data["driver_user"])).status_code == 404
+
+
+def test_create_shipment_rolls_back_atomically_on_audit_failure(
+    db_session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.modules.shipments.schemas import ShipmentCreateRequest
+
+    data = _seed_dispatch_actors(db_session)
+    org = data["org"]
+    admin = data["admin"]
+    customer = data["customer"]
+
+    def failing_audit_log(*args, **kwargs):
+        raise RuntimeError("Simulated audit write failure")
+
+    monkeypatch.setattr(shipment_service, "record_audit_log", failing_audit_log)
+
+    with pytest.raises(RuntimeError, match="Simulated audit write failure"):
+        shipment_service.create_shipment(
+            db_session,
+            organization_id=org.id,
+            actor_user_id=admin.id,
+            payload=ShipmentCreateRequest(
+                customer_id=customer.id,
+                reference_number="ROLLBACK-CREATE-1",
+                origin_address="A",
+                destination_address="B",
+            ),
+        )
+
+    db_session.expire_all()
+    assert db_session.scalar(select(Shipment).where(Shipment.reference_number == "ROLLBACK-CREATE-1")) is None
+    assert db_session.scalars(select(ShipmentEvent)).all() == []

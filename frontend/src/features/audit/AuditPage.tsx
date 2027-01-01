@@ -1,17 +1,36 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { listAuditLogs } from "../../api/audit";
 import { ApiError } from "../../api/client";
+import { PaginationControls } from "../../components/ui/PaginationControls";
 import type { AuditLog } from "../../types/api";
 
 const PAGE_SIZE = 25;
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+interface AppliedAuditFilters {
+  action: string;
+  resourceType: string;
+  resourceId: string;
+  startDate: string;
+  endDate: string;
+}
+
+const EMPTY_FILTERS: AppliedAuditFilters = {
+  action: "",
+  resourceType: "",
+  resourceId: "",
+  startDate: "",
+  endDate: "",
+};
 
 export function AuditPage() {
   const [logs, setLogs] = useState<AuditLog[]>([]);
-  const [action, setAction] = useState("");
-  const [resourceType, setResourceType] = useState("");
-  const [resourceId, setResourceId] = useState("");
-  const [startDate, setStartDate] = useState("");
-  const [endDate, setEndDate] = useState("");
+  const [draftAction, setDraftAction] = useState("");
+  const [draftResourceType, setDraftResourceType] = useState("");
+  const [draftResourceId, setDraftResourceId] = useState("");
+  const [draftStartDate, setDraftStartDate] = useState("");
+  const [draftEndDate, setDraftEndDate] = useState("");
+  const [appliedFilters, setAppliedFilters] = useState<AppliedAuditFilters>(EMPTY_FILTERS);
   const [skip, setSkip] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -24,11 +43,15 @@ export function AuditPage() {
         await listAuditLogs({
           skip,
           limit: PAGE_SIZE,
-          action: action.trim() || undefined,
-          resource_type: resourceType.trim() || undefined,
-          resource_id: resourceId.trim() || undefined,
-          start_date: startDate ? new Date(startDate).toISOString() : undefined,
-          end_date: endDate ? new Date(endDate).toISOString() : undefined,
+          action: appliedFilters.action || undefined,
+          resource_type: appliedFilters.resourceType || undefined,
+          resource_id: appliedFilters.resourceId || undefined,
+          start_date: appliedFilters.startDate
+            ? new Date(appliedFilters.startDate).toISOString()
+            : undefined,
+          end_date: appliedFilters.endDate
+            ? new Date(appliedFilters.endDate).toISOString()
+            : undefined,
         }),
       );
     } catch (err) {
@@ -36,7 +59,7 @@ export function AuditPage() {
     } finally {
       setLoading(false);
     }
-  }, [action, endDate, resourceId, resourceType, skip, startDate]);
+  }, [appliedFilters, skip]);
 
   useEffect(() => {
     void loadData();
@@ -44,8 +67,31 @@ export function AuditPage() {
 
   function handleFilterSubmit(e: FormEvent) {
     e.preventDefault();
+    const trimmedId = draftResourceId.trim();
+    if (trimmedId && !UUID_REGEX.test(trimmedId)) {
+      setError("Resource ID must be a valid UUID.");
+      return;
+    }
+    setError(null);
     setSkip(0);
-    void loadData();
+    setAppliedFilters({
+      action: draftAction.trim(),
+      resourceType: draftResourceType.trim(),
+      resourceId: trimmedId,
+      startDate: draftStartDate,
+      endDate: draftEndDate,
+    });
+  }
+
+  function handleReset() {
+    setDraftAction("");
+    setDraftResourceType("");
+    setDraftResourceId("");
+    setDraftStartDate("");
+    setDraftEndDate("");
+    setError(null);
+    setSkip(0);
+    setAppliedFilters({ ...EMPTY_FILTERS });
   }
 
   return (
@@ -63,8 +109,8 @@ export function AuditPage() {
             <input
               id="au-action"
               placeholder="e.g. SHIPMENT_ASSIGNED"
-              value={action}
-              onChange={(e) => setAction(e.target.value)}
+              value={draftAction}
+              onChange={(e) => setDraftAction(e.target.value)}
             />
           </div>
           <div className="field">
@@ -72,16 +118,16 @@ export function AuditPage() {
             <input
               id="au-rtype"
               placeholder="e.g. SHIPMENT"
-              value={resourceType}
-              onChange={(e) => setResourceType(e.target.value)}
+              value={draftResourceType}
+              onChange={(e) => setDraftResourceType(e.target.value)}
             />
           </div>
           <div className="field">
             <label htmlFor="au-rid">Resource ID (UUID)</label>
             <input
               id="au-rid"
-              value={resourceId}
-              onChange={(e) => setResourceId(e.target.value)}
+              value={draftResourceId}
+              onChange={(e) => setDraftResourceId(e.target.value)}
             />
           </div>
           <div className="field">
@@ -89,8 +135,8 @@ export function AuditPage() {
             <input
               id="au-start"
               type="datetime-local"
-              value={startDate}
-              onChange={(e) => setStartDate(e.target.value)}
+              value={draftStartDate}
+              onChange={(e) => setDraftStartDate(e.target.value)}
             />
           </div>
           <div className="field">
@@ -98,13 +144,16 @@ export function AuditPage() {
             <input
               id="au-end"
               type="datetime-local"
-              value={endDate}
-              onChange={(e) => setEndDate(e.target.value)}
+              value={draftEndDate}
+              onChange={(e) => setDraftEndDate(e.target.value)}
             />
           </div>
-          <div className="field" style={{ justifyContent: "flex-end" }}>
+          <div className="actions-row" style={{ alignItems: "flex-end" }}>
             <button type="submit" className="btn btn-primary">
               Apply Filters
+            </button>
+            <button type="button" className="btn btn-secondary" onClick={handleReset}>
+              Reset
             </button>
           </div>
         </form>
@@ -146,24 +195,13 @@ export function AuditPage() {
           </div>
         )}
 
-        <div className="actions-row" style={{ marginTop: 12, justifyContent: "flex-end" }}>
-          <button
-            type="button"
-            className="btn btn-secondary btn-sm"
-            disabled={skip === 0}
-            onClick={() => setSkip((v) => Math.max(0, v - PAGE_SIZE))}
-          >
-            Previous
-          </button>
-          <button
-            type="button"
-            className="btn btn-secondary btn-sm"
-            disabled={logs.length < PAGE_SIZE}
-            onClick={() => setSkip((v) => v + PAGE_SIZE)}
-          >
-            Next
-          </button>
-        </div>
+        <PaginationControls
+          skip={skip}
+          pageSize={PAGE_SIZE}
+          itemCount={logs.length}
+          onPageChange={setSkip}
+          alignEnd
+        />
       </div>
     </div>
   );

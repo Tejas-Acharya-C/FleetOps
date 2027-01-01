@@ -10,6 +10,19 @@ export interface DriverPayload {
   employment_status?: DriverEmploymentStatus;
 }
 
+export interface LinkableDriverUser {
+  id: string;
+  full_name: string;
+  email: string;
+  is_active: boolean;
+}
+
+export function listLinkableDriverUsers(driverId?: string): Promise<LinkableDriverUser[]> {
+  return apiRequest<LinkableDriverUser[]>("/api/v1/drivers/linkable-users", {
+    query: driverId ? { driver_id: driverId } : undefined,
+  });
+}
+
 export function listDrivers(params?: {
   skip?: number;
   limit?: number;

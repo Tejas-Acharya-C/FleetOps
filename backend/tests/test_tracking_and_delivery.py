@@ -242,7 +242,8 @@ def test_tracking_progression_idempotency_timezone_and_out_of_order(
     )
     assert r3.status_code == 200
 
-    # 4. Valid DELIVERED -> releases assignment, idempotent replay works even after release
+    # 4. Valid DELIVERED -> releases assignment; terminal replay by owner succeeds idempotently,
+    #    while normal shipment access remains restricted (404).
     t4 = t3 + timedelta(minutes=30)
     r4 = client.post(
         f"/api/v1/shipments/{sid}/tracking",
@@ -267,6 +268,7 @@ def test_tracking_progression_idempotency_timezone_and_out_of_order(
     )
     assert r4_replay.status_code == 200
     assert r4_replay.json()["id"] == r4.json()["id"]
+    assert client.get(f"/api/v1/shipments/{sid}", headers=drv_headers).status_code == 404
 
     # Verify DB state: DELIVERED, assignment released, history preserved
     db_session.expire_all()
@@ -326,7 +328,8 @@ def test_failed_delivery_exceptions_resolution_and_retry_workflow(
     )
     assert fail_resp.status_code == 200
 
-    # Idempotent replay of failed delivery does NOT create a second exception
+    # Terminal replay of failed delivery by the same driver succeeds idempotently (200)
+    # without creating a second exception
     fail_replay = client.post(
         f"/api/v1/shipments/{sid}/tracking",
         headers=drv_headers,
@@ -338,6 +341,7 @@ def test_failed_delivery_exceptions_resolution_and_retry_workflow(
         },
     )
     assert fail_replay.status_code == 200
+    assert fail_replay.json()["id"] == fail_resp.json()["id"]
 
     ex_list = client.get(f"/api/v1/exceptions?shipment_id={sid}", headers=disp_headers).json()
     assert len(ex_list) == 1
@@ -574,11 +578,10 @@ def test_cross_driver_idempotency_replay_rejected_and_owner_replay_preserved(
     driver_b_headers = auth_headers(data["other_driver_user"])
     t1 = datetime(2026, 12, 31, 12, 0, 0, tzinfo=UTC)
 
-    # Advance to OUT_FOR_DELIVERY and complete delivery as Driver A
+    # Advance to OUT_FOR_DELIVERY as Driver A (active assignment)
     for step, key in [
         ("PICKED_UP", "cd-p1"),
         ("IN_TRANSIT", "cd-p2"),
-        ("OUT_FOR_DELIVERY", "cd-p3"),
     ]:
         assert (
             client.post(
@@ -589,25 +592,25 @@ def test_cross_driver_idempotency_replay_rejected_and_owner_replay_preserved(
             == 200
         )
 
-    delivered_payload = {
-        "event_type": "DELIVERED",
-        "event_timestamp": (t1 + timedelta(minutes=10)).isoformat(),
-        "description": "Left at reception",
-        "idempotency_key": "cd-delivered-key",
+    ofd_payload = {
+        "event_type": "OUT_FOR_DELIVERY",
+        "event_timestamp": (t1 + timedelta(minutes=5)).isoformat(),
+        "description": "Out on final leg",
+        "idempotency_key": "cd-ofd-key",
     }
-    deliv_resp = client.post(
+    ofd_resp = client.post(
         f"/api/v1/shipments/{sid}/tracking",
         headers=driver_a_headers,
-        json=delivered_payload,
+        json=ofd_payload,
     )
-    assert deliv_resp.status_code == 200
-    original_event_id = deliv_resp.json()["id"]
+    assert ofd_resp.status_code == 200
+    original_event_id = ofd_resp.json()["id"]
 
-    # Test A: Driver B attempts to replay Driver A's key (same payload) after release -> 403
+    # Test A: Driver B attempts to replay Driver A's key (same payload) -> 403
     replay_b_same = client.post(
         f"/api/v1/shipments/{sid}/tracking",
         headers=driver_b_headers,
-        json=delivered_payload,
+        json=ofd_payload,
     )
     assert replay_b_same.status_code == 403
     assert "id" not in replay_b_same.json()
@@ -619,34 +622,220 @@ def test_cross_driver_idempotency_replay_rejected_and_owner_replay_preserved(
         json={
             "event_type": "IN_TRANSIT",
             "event_timestamp": t1.isoformat(),
-            "idempotency_key": "cd-delivered-key",
+            "idempotency_key": "cd-ofd-key",
         },
     )
     assert replay_b_diff.status_code == 403
 
-    # Test B: Driver A replays exact same request after assignment release -> 200 with original event
+    # Test B: Driver A replays exact same request while actively assigned -> 200 with original event
     replay_a = client.post(
         f"/api/v1/shipments/{sid}/tracking",
         headers=driver_a_headers,
-        json=delivered_payload,
+        json=ofd_payload,
     )
     assert replay_a.status_code == 200
     assert replay_a.json()["id"] == original_event_id
 
-    # Test C: Driver A submits same key with different payload -> 409
+    # Test C: Driver A submits same key with different payload while actively assigned -> 409
     conflict_a = client.post(
         f"/api/v1/shipments/{sid}/tracking",
         headers=driver_a_headers,
         json={
             "event_type": "PICKED_UP",
             "event_timestamp": t1.isoformat(),
-            "idempotency_key": "cd-delivered-key",
+            "idempotency_key": "cd-ofd-key",
         },
     )
     assert conflict_a.status_code == 409
 
+    # Complete delivery -> releases assignment; Driver A replay after release is now rejected (403)
+    deliv_resp = client.post(
+        f"/api/v1/shipments/{sid}/tracking",
+        headers=driver_a_headers,
+        json={
+            "event_type": "DELIVERED",
+            "event_timestamp": (t1 + timedelta(minutes=10)).isoformat(),
+            "description": "Left at reception",
+            "idempotency_key": "cd-delivered-key",
+        },
+    )
+    assert deliv_resp.status_code == 200
+    assert (
+        client.post(
+            f"/api/v1/shipments/{sid}/tracking",
+            headers=driver_a_headers,
+            json=ofd_payload,
+        ).status_code
+        == 403
+    )
+
     # Verify DB state unchanged (no extra events, exceptions, or assignments)
     db_session.expire_all()
-    assert len(db_session.scalars(select(ShipmentEvent).where(ShipmentEvent.shipment_id == sid, ShipmentEvent.idempotency_key == "cd-delivered-key")).all()) == 1
+    assert len(db_session.scalars(select(ShipmentEvent).where(ShipmentEvent.shipment_id == sid, ShipmentEvent.idempotency_key == "cd-ofd-key")).all()) == 1
     assert len(db_session.scalars(select(ShipmentException).where(ShipmentException.shipment_id == sid)).all()) == 0
     assert len(db_session.scalars(select(Assignment).where(Assignment.shipment_id == sid)).all()) == 1
+
+
+def test_inactive_or_terminated_driver_and_deactivated_user_blocked_from_tracking(
+    client: TestClient, db_session: Session
+) -> None:
+    from app.modules.fleet.models import Driver, DriverEmploymentStatus
+
+    data = _setup_assigned_shipment(client, db_session)
+    sid = data["shipment_id"]
+    drv_headers = auth_headers(data["driver_user"])
+    t1 = datetime(2026, 12, 31, 12, 0, 0, tzinfo=UTC)
+
+    # Mark driver profile INACTIVE after dispatch -> tracking blocked (403)
+    drv_row = db_session.scalar(select(Driver).where(Driver.user_id == data["driver_user"].id))
+    assert drv_row is not None
+    drv_row.employment_status = DriverEmploymentStatus.INACTIVE
+    db_session.commit()
+
+    assert (
+        client.post(
+            f"/api/v1/shipments/{sid}/tracking",
+            headers=drv_headers,
+            json={"event_type": "PICKED_UP", "event_timestamp": t1.isoformat(), "idempotency_key": "k-inact"},
+        ).status_code
+        == 403
+    )
+
+    # Mark driver profile TERMINATED -> tracking blocked (403)
+    drv_row.employment_status = DriverEmploymentStatus.TERMINATED
+    db_session.commit()
+    assert (
+        client.post(
+            f"/api/v1/shipments/{sid}/tracking",
+            headers=drv_headers,
+            json={"event_type": "PICKED_UP", "event_timestamp": t1.isoformat(), "idempotency_key": "k-term"},
+        ).status_code
+        == 403
+    )
+
+    # Restore ACTIVE driver, deactivate User -> 401
+    drv_row.employment_status = DriverEmploymentStatus.ACTIVE
+    data["driver_user"].is_active = False
+    db_session.commit()
+    assert (
+        client.post(
+            f"/api/v1/shipments/{sid}/tracking",
+            headers=drv_headers,
+            json={"event_type": "PICKED_UP", "event_timestamp": t1.isoformat(), "idempotency_key": "k-user-inact"},
+        ).status_code
+        == 401
+    )
+
+
+def test_terminal_delivery_failed_replay_reassignment_and_concurrency(
+    test_engine, client: TestClient, db_session: Session
+) -> None:
+    data = _setup_assigned_shipment(client, db_session, org_name="Term Org", admin_email="admin@term.com", driver_email="drv@term.com")
+    sid = data["shipment_id"]
+    drv_a_headers = auth_headers(data["driver_user"])
+    drv_b_headers = auth_headers(data["other_driver_user"])
+    disp_headers = auth_headers(data["dispatcher"])
+    t1 = datetime(2026, 12, 31, 12, 0, 0, tzinfo=UTC)
+
+    # Advance to PICKED_UP
+    assert (
+        client.post(
+            f"/api/v1/shipments/{sid}/tracking",
+            headers=drv_a_headers,
+            json={"event_type": "PICKED_UP", "event_timestamp": t1.isoformat(), "idempotency_key": "term-p1"},
+        ).status_code
+        == 200
+    )
+
+    # Concurrent duplicate DELIVERY_FAILED requests via separate PostgreSQL sessions
+    SessionFactory = sessionmaker(bind=test_engine, autocommit=False, autoflush=False, class_=Session)
+    barrier = threading.Barrier(2)
+    t_fail = t1 + timedelta(minutes=10)
+
+    def fail_worker() -> str:
+        session = SessionFactory()
+        try:
+            user_in_session = session.scalar(select(User).where(User.id == data["driver_user"].id))
+            barrier.wait(timeout=10)
+            _, created = shipment_service.submit_tracking_event(
+                session,
+                current_user=user_in_session,
+                shipment_id=db_session.scalar(select(Shipment.id).where(Shipment.id == sid)),
+                payload=TrackingSubmissionRequest(
+                    event_type=TrackingEventType.DELIVERY_FAILED,
+                    event_timestamp=t_fail,
+                    description="Customer unavailable",
+                    idempotency_key="term-fail-key",
+                ),
+            )
+            return "CREATED" if created else "REPLAYED"
+        finally:
+            session.close()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = [f.result() for f in [pool.submit(fail_worker), pool.submit(fail_worker)]]
+    assert sorted(results) == ["CREATED", "REPLAYED"]
+
+    # Same driver replays DELIVERY_FAILED with same key & payload -> 200, no duplicate exception
+    fail_payload = {
+        "event_type": "DELIVERY_FAILED",
+        "event_timestamp": t_fail.isoformat(),
+        "description": "  Customer unavailable ",
+        "idempotency_key": "term-fail-key",
+    }
+    replay_ok = client.post(f"/api/v1/shipments/{sid}/tracking", headers=drv_a_headers, json=fail_payload)
+    assert replay_ok.status_code == 200
+
+    # Same key with different payload -> 409
+    replay_conflict = client.post(
+        f"/api/v1/shipments/{sid}/tracking",
+        headers=drv_a_headers,
+        json={
+            "event_type": "DELIVERY_FAILED",
+            "event_timestamp": t_fail.isoformat(),
+            "description": "Wrong address",
+            "idempotency_key": "term-fail-key",
+        },
+    )
+    assert replay_conflict.status_code == 409
+
+    # Different driver -> 403
+    assert (
+        client.post(f"/api/v1/shipments/{sid}/tracking", headers=drv_b_headers, json=fail_payload).status_code
+        == 403
+    )
+
+    # Normal shipment access remains restricted after assignment release -> 404
+    assert client.get(f"/api/v1/shipments/{sid}", headers=drv_a_headers).status_code == 404
+
+    # Resolve exception, retry, and reassign to Driver B
+    exc_list = client.get(f"/api/v1/exceptions?shipment_id={sid}", headers=disp_headers).json()
+    assert len(exc_list) == 1
+    assert (
+        client.post(
+            f"/api/v1/exceptions/{exc_list[0]['id']}/resolve",
+            headers=disp_headers,
+            json={"resolution_notes": "Rescheduled"},
+        ).status_code
+        == 200
+    )
+    assert client.post(f"/api/v1/shipments/{sid}/retry", headers=disp_headers).status_code == 200
+
+    other_driver = db_session.scalar(
+        select(Driver).where(Driver.user_id == data["other_driver_user"].id)
+    )
+    assert other_driver is not None
+    assert (
+        client.post(
+            f"/api/v1/shipments/{sid}/assign",
+            headers=disp_headers,
+            json={"driver_id": str(other_driver.id), "vehicle_id": str(data["vehicle"].id)},
+        ).status_code
+        == 200
+    )
+
+    # Old driver (Driver A) after reassignment -> 403 even with original terminal key
+    assert (
+        client.post(f"/api/v1/shipments/{sid}/tracking", headers=drv_a_headers, json=fail_payload).status_code
+        == 403
+    )

@@ -42,7 +42,7 @@ def test_admin_and_dispatcher_can_create_list_get_and_update_driver(
     assert d1["employment_status"] == "ACTIVE"
     assert d1["organization_id"] == str(org.id)
 
-    # DISPATCHER creates driver with linked user in same org
+    # DISPATCHER cannot create a driver with a linked user (ADMIN-only)
     driver_user = User(
         organization_id=org.id,
         full_name="Sam User",
@@ -54,7 +54,7 @@ def test_admin_and_dispatcher_can_create_list_get_and_update_driver(
     db_session.add(driver_user)
     db_session.commit()
 
-    resp2 = client.post(
+    resp_disp_link = client.post(
         "/api/v1/drivers",
         headers=auth_headers(dispatcher),
         json={
@@ -63,8 +63,28 @@ def test_admin_and_dispatcher_can_create_list_get_and_update_driver(
             "user_id": str(driver_user.id),
         },
     )
+    assert resp_disp_link.status_code == 403
+
+    # ADMIN creates driver with linked user in same org
+    resp2 = client.post(
+        "/api/v1/drivers",
+        headers=auth_headers(admin),
+        json={
+            "full_name": "Sam Driver",
+            "license_number": "DL-99999",
+            "user_id": str(driver_user.id),
+        },
+    )
     assert resp2.status_code == 201
     assert resp2.json()["user_id"] == str(driver_user.id)
+
+    # DISPATCHER cannot change user_id via PATCH
+    resp_disp_patch_link = client.patch(
+        f"/api/v1/drivers/{d1['id']}",
+        headers=auth_headers(dispatcher),
+        json={"user_id": str(driver_user.id)},
+    )
+    assert resp_disp_patch_link.status_code == 403
 
     # List & filter
     list_resp = client.get("/api/v1/drivers?skip=0&limit=10", headers=auth_headers(admin))
@@ -254,3 +274,69 @@ def test_driver_soft_deactivation_preserves_record_and_linked_user(
     )
     assert unrelated_patch.status_code == 200
     assert unrelated_patch.json()["employment_status"] == "TERMINATED"
+
+
+def test_terminated_driver_transition_guards_and_linkable_users_endpoint(
+    client: TestClient, db_session: Session
+) -> None:
+    org, admin = create_org_and_user(
+        db_session, org_name="Term Org", email="admin@term.com", role=UserRole.ADMIN
+    )
+    disp = User(
+        organization_id=org.id,
+        full_name="Disp",
+        email="disp@term.com",
+        password_hash=admin.password_hash,
+        role=UserRole.DISPATCHER,
+        is_active=True,
+    )
+    drv_unlinked = User(
+        organization_id=org.id,
+        full_name="Unlinked Driver",
+        email="unlinked@term.com",
+        password_hash=admin.password_hash,
+        role=UserRole.DRIVER,
+        is_active=True,
+    )
+    db_session.add_all([disp, drv_unlinked])
+    db_session.commit()
+
+    d_term = client.post(
+        "/api/v1/drivers",
+        headers=auth_headers(admin),
+        json={"full_name": "Term Driver", "license_number": "DL-TERM-1", "employment_status": "TERMINATED"},
+    ).json()
+
+    # Whitespace-only full_name rejected
+    assert (
+        client.post(
+            "/api/v1/drivers",
+            headers=auth_headers(admin),
+            json={"full_name": "   ", "license_number": "DL-WS-1"},
+        ).status_code
+        == 422
+    )
+
+    # Terminated driver cannot transition to ACTIVE, INACTIVE, or ON_LEAVE
+    for target_status in ("ACTIVE", "INACTIVE", "ON_LEAVE"):
+        resp = client.patch(
+            f"/api/v1/drivers/{d_term['id']}",
+            headers=auth_headers(admin),
+            json={"employment_status": target_status},
+        )
+        assert resp.status_code == 409
+
+    # Harmless non-status edit on terminated driver succeeds
+    ok_edit = client.patch(
+        f"/api/v1/drivers/{d_term['id']}",
+        headers=auth_headers(disp),
+        json={"phone": "555-8888"},
+    )
+    assert ok_edit.status_code == 200
+    assert ok_edit.json()["employment_status"] == "TERMINATED"
+
+    # Linkable-users endpoint: ADMIN-only, returns unlinked active DRIVERs
+    assert client.get("/api/v1/drivers/linkable-users", headers=auth_headers(disp)).status_code == 403
+    linkable = client.get("/api/v1/drivers/linkable-users", headers=auth_headers(admin))
+    assert linkable.status_code == 200
+    assert [u["id"] for u in linkable.json()] == [str(drv_unlinked.id)]

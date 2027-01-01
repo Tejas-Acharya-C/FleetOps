@@ -1,16 +1,26 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { ApiError } from "../../api/client";
-import { createDriver, deactivateDriver, listDrivers, updateDriver } from "../../api/drivers";
-import { listUsers } from "../../api/users";
+import {
+  createDriver,
+  deactivateDriver,
+  listDrivers,
+  listLinkableDriverUsers,
+  updateDriver,
+  type LinkableDriverUser,
+} from "../../api/drivers";
+import { PaginationControls } from "../../components/ui/PaginationControls";
 import { StatusBadge } from "../../components/ui/StatusBadge";
-import type { Driver, DriverEmploymentStatus, User } from "../../types/api";
+import type { Driver, DriverEmploymentStatus } from "../../types/api";
 import { useAuth } from "../auth/AuthContext";
+
+const PAGE_SIZE = 20;
 
 export function DriversPage() {
   const { user: currentUser } = useAuth();
   const [drivers, setDrivers] = useState<Driver[]>([]);
-  const [driverUsers, setDriverUsers] = useState<User[]>([]);
+  const [driverUsers, setDriverUsers] = useState<LinkableDriverUser[]>([]);
   const [statusFilter, setStatusFilter] = useState<string>("");
+  const [skip, setSkip] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
@@ -22,31 +32,42 @@ export function DriversPage() {
   const [licenseExpiry, setLicenseExpiry] = useState("");
   const [linkedUserId, setLinkedUserId] = useState("");
   const [employmentStatus, setEmploymentStatus] = useState<DriverEmploymentStatus>("ACTIVE");
+  const [deactivatingId, setDeactivatingId] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+
+  const loadLinkableUsers = useCallback(async () => {
+    if (currentUser?.role !== "ADMIN") return;
+    try {
+      setDriverUsers(await listLinkableDriverUsers(editingId ?? undefined));
+    } catch (err) {
+      setError(err instanceof ApiError ? err.detail : "Failed to load linkable driver accounts.");
+    }
+  }, [currentUser?.role, editingId]);
 
   const loadData = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
       const list = await listDrivers({
-        limit: 100,
+        skip,
+        limit: PAGE_SIZE,
         employment_status: statusFilter ? (statusFilter as DriverEmploymentStatus) : undefined,
       });
       setDrivers(list);
-      if (currentUser?.role === "ADMIN") {
-        const users = await listUsers(100, 0);
-        setDriverUsers(users.filter((u) => u.role === "DRIVER" && u.is_active));
-      }
     } catch (err) {
       setError(err instanceof ApiError ? err.detail : "Failed to load drivers.");
     } finally {
       setLoading(false);
     }
-  }, [currentUser?.role, statusFilter]);
+  }, [skip, statusFilter]);
 
   useEffect(() => {
     void loadData();
   }, [loadData]);
+
+  useEffect(() => {
+    void loadLinkableUsers();
+  }, [loadLinkableUsers]);
 
   function resetForm() {
     setEditingId(null);
@@ -74,14 +95,17 @@ export function DriversPage() {
     setSuccess(null);
     setSubmitting(true);
     try {
-      const payload = {
+      const basePayload = {
         full_name: fullName,
         phone: phone.trim() || null,
         license_number: licenseNumber,
         license_expiry_date: licenseExpiry || null,
-        user_id: linkedUserId || null,
         employment_status: employmentStatus,
       };
+      const payload =
+        currentUser?.role === "ADMIN"
+          ? { ...basePayload, user_id: linkedUserId || null }
+          : basePayload;
       if (editingId) {
         await updateDriver(editingId, payload);
         setSuccess("Driver updated.");
@@ -90,7 +114,7 @@ export function DriversPage() {
         setSuccess("Driver created.");
       }
       resetForm();
-      await loadData();
+      await Promise.all([loadData(), loadLinkableUsers()]);
     } catch (err) {
       setError(err instanceof ApiError ? err.detail : "Failed to save driver.");
     } finally {
@@ -102,12 +126,15 @@ export function DriversPage() {
     if (!window.confirm(`Set driver ${d.full_name} to INACTIVE?`)) return;
     setError(null);
     setSuccess(null);
+    setDeactivatingId(d.id);
     try {
       await deactivateDriver(d.id);
       setSuccess(`Driver ${d.full_name} deactivated.`);
       await loadData();
     } catch (err) {
       setError(err instanceof ApiError ? err.detail : "Failed to deactivate driver.");
+    } finally {
+      setDeactivatingId(null);
     }
   }
 
@@ -122,6 +149,9 @@ export function DriversPage() {
 
       <div className="card">
         <h3>{editingId ? "Edit Driver" : "Add Driver"}</h3>
+        <p className="muted" style={{ marginTop: 0 }}>
+          A driver profile can be created without a login account, but must be linked to an active DRIVER account before dispatch.
+        </p>
         <form onSubmit={handleSubmit} className="form-grid">
           <div className="field">
             <label htmlFor="d-name">Full Name</label>
@@ -152,17 +182,21 @@ export function DriversPage() {
               <option value="TERMINATED">TERMINATED</option>
             </select>
           </div>
-          {currentUser?.role === "ADMIN" && (
+          {currentUser?.role === "ADMIN" ? (
             <div className="field">
               <label htmlFor="d-user">Linked User Account (optional)</label>
               <select id="d-user" value={linkedUserId} onChange={(e) => setLinkedUserId(e.target.value)}>
                 <option value="">None</option>
                 {driverUsers.map((u) => (
                   <option key={u.id} value={u.id}>
-                    {u.full_name} ({u.email})
+                    {u.full_name} ({u.email}){!u.is_active ? " — Inactive" : ""}
                   </option>
                 ))}
               </select>
+            </div>
+          ) : (
+            <div className="field" style={{ justifyContent: "flex-end" }}>
+              <span className="muted">Account linking is restricted to administrators.</span>
             </div>
           )}
           <div className="actions-row" style={{ alignItems: "flex-end" }}>
@@ -181,7 +215,13 @@ export function DriversPage() {
       <div className="card">
         <div className="page-header" style={{ marginBottom: 12 }}>
           <h3 style={{ margin: 0 }}>Driver Roster ({drivers.length})</h3>
-          <select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}>
+          <select
+            value={statusFilter}
+            onChange={(e) => {
+              setSkip(0);
+              setStatusFilter(e.target.value);
+            }}
+          >
             <option value="">All employment statuses</option>
             <option value="ACTIVE">ACTIVE</option>
             <option value="ON_LEAVE">ON_LEAVE</option>
@@ -216,7 +256,13 @@ export function DriversPage() {
                     <td>
                       <StatusBadge status={d.employment_status} />
                     </td>
-                    <td className="mono">{d.user_id ?? "—"}</td>
+                    <td>
+                      {d.user_id ? (
+                        <StatusBadge status="ACTIVE" />
+                      ) : (
+                        <span className="badge badge-warning">Unlinked (cannot dispatch)</span>
+                      )}
+                    </td>
                     <td>
                       <div className="actions-row">
                         <button type="button" className="btn btn-secondary btn-sm" onClick={() => startEdit(d)}>
@@ -226,9 +272,10 @@ export function DriversPage() {
                           <button
                             type="button"
                             className="btn btn-danger btn-sm"
+                            disabled={deactivatingId === d.id}
                             onClick={() => void handleDeactivate(d)}
                           >
-                            Deactivate
+                            {deactivatingId === d.id ? "Deactivating..." : "Deactivate"}
                           </button>
                         )}
                       </div>
@@ -239,6 +286,12 @@ export function DriversPage() {
             </table>
           </div>
         )}
+        <PaginationControls
+          skip={skip}
+          pageSize={PAGE_SIZE}
+          itemCount={drivers.length}
+          onPageChange={setSkip}
+        />
       </div>
     </div>
   );

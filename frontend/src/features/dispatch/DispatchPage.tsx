@@ -17,6 +17,7 @@ export function DispatchPage() {
   const [selectedVehicleId, setSelectedVehicleId] = useState("");
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
+  const [releasingId, setReleasingId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
 
@@ -68,14 +69,20 @@ export function DispatchPage() {
     if (!window.confirm("Release this active assignment?")) return;
     setError(null);
     setSuccess(null);
+    setReleasingId(shipmentId);
     try {
       await releaseShipment(shipmentId, "Released from dispatch board");
       setSuccess("Assignment released; shipment returned to READY_FOR_DISPATCH.");
       await loadData();
     } catch (err) {
       setError(err instanceof ApiError ? err.detail : "Failed to release assignment.");
+    } finally {
+      setReleasingId(null);
     }
   }
+
+  const eligibleDrivers = drivers.filter((d) => d.user_id !== null);
+  const unlinkedCount = drivers.length - eligibleDrivers.length;
 
   return (
     <div>
@@ -89,7 +96,8 @@ export function DispatchPage() {
       <div className="card">
         <h3>Assign Driver & Vehicle</h3>
         <p className="muted" style={{ marginTop: 0 }}>
-          Backend dispatch validates active assignment availability, capacity, and concurrency locks authoritatively.
+          Backend dispatch validates active assignment availability, linked DRIVER account status, capacity, and concurrency locks authoritatively.
+          {unlinkedCount > 0 && ` (${unlinkedCount} active driver(s) are unlinked and excluded from dispatch.)`}
         </p>
         <form onSubmit={handleAssign} className="form-grid">
           <div className="field">
@@ -116,8 +124,8 @@ export function DispatchPage() {
               onChange={(e) => setSelectedDriverId(e.target.value)}
               required
             >
-              <option value="">Select driver...</option>
-              {drivers.map((d) => (
+              <option value="">Select linked driver...</option>
+              {eligibleDrivers.map((d) => (
                 <option key={d.id} value={d.id}>
                   {d.full_name} ({d.license_number})
                 </option>
@@ -183,9 +191,10 @@ export function DispatchPage() {
                         <button
                           type="button"
                           className="btn btn-danger btn-sm"
+                          disabled={releasingId === s.id}
                           onClick={() => void handleRelease(s.id)}
                         >
-                          Release
+                          {releasingId === s.id ? "Releasing..." : "Release"}
                         </button>
                       </div>
                     </td>

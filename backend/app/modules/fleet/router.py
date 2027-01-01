@@ -12,6 +12,7 @@ from app.modules.fleet.schemas import (
     DriverCreateRequest,
     DriverResponse,
     DriverUpdateRequest,
+    LinkableDriverUserResponse,
     VehicleCreateRequest,
     VehicleResponse,
     VehicleUpdateRequest,
@@ -34,6 +35,11 @@ def create_driver(
     organization_id: UUID = Depends(get_current_organization_id),
     db: Session = Depends(get_db),
 ) -> DriverResponse:
+    if payload.user_id is not None and current_user.role != UserRole.ADMIN:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only administrators can link user accounts to driver profiles.",
+        )
     try:
         driver = service.create_driver(
             db,
@@ -67,6 +73,27 @@ def list_drivers(
     return [DriverResponse.model_validate(d) for d in drivers]
 
 
+@drivers_router.get(
+    "/linkable-users",
+    response_model=list[LinkableDriverUserResponse],
+)
+def list_linkable_driver_users(
+    driver_id: UUID | None = Query(default=None),
+    _: User = Depends(require_roles(UserRole.ADMIN)),
+    organization_id: UUID = Depends(get_current_organization_id),
+    db: Session = Depends(get_db),
+) -> list[LinkableDriverUserResponse]:
+    try:
+        users = service.list_linkable_driver_users(
+            db,
+            organization_id=organization_id,
+            driver_id=driver_id,
+        )
+    except service.FleetNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    return [LinkableDriverUserResponse.model_validate(user) for user in users]
+
+
 @drivers_router.get("/{driver_id}", response_model=DriverResponse)
 def get_driver(
     driver_id: UUID,
@@ -89,6 +116,11 @@ def update_driver(
     organization_id: UUID = Depends(get_current_organization_id),
     db: Session = Depends(get_db),
 ) -> DriverResponse:
+    if "user_id" in payload.model_fields_set and current_user.role != UserRole.ADMIN:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only administrators can modify the user account linked to a driver profile.",
+        )
     try:
         driver = service.update_driver(
             db,
@@ -182,6 +214,8 @@ def get_vehicle(
         )
     except service.FleetNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except service.FleetConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
     return VehicleResponse.model_validate(vehicle)
 
 
@@ -224,4 +258,6 @@ def deactivate_vehicle(
         )
     except service.FleetNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except service.FleetConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
     return VehicleResponse.model_validate(vehicle)

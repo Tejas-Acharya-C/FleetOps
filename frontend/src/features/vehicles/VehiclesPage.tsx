@@ -1,12 +1,16 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { ApiError } from "../../api/client";
 import { createVehicle, deactivateVehicle, listVehicles, updateVehicle } from "../../api/vehicles";
+import { PaginationControls } from "../../components/ui/PaginationControls";
 import { StatusBadge } from "../../components/ui/StatusBadge";
 import type { Vehicle, VehicleOperationalStatus } from "../../types/api";
+
+const PAGE_SIZE = 20;
 
 export function VehiclesPage() {
   const [vehicles, setVehicles] = useState<Vehicle[]>([]);
   const [statusFilter, setStatusFilter] = useState("");
+  const [skip, setSkip] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
@@ -18,6 +22,7 @@ export function VehiclesPage() {
   const [year, setYear] = useState("");
   const [capacityKg, setCapacityKg] = useState("");
   const [opStatus, setOpStatus] = useState<VehicleOperationalStatus>("ACTIVE");
+  const [deactivatingId, setDeactivatingId] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
   const loadData = useCallback(async () => {
@@ -26,7 +31,8 @@ export function VehiclesPage() {
     try {
       setVehicles(
         await listVehicles({
-          limit: 100,
+          skip,
+          limit: PAGE_SIZE,
           operational_status: statusFilter ? (statusFilter as VehicleOperationalStatus) : undefined,
         }),
       );
@@ -35,7 +41,7 @@ export function VehiclesPage() {
     } finally {
       setLoading(false);
     }
-  }, [statusFilter]);
+  }, [skip, statusFilter]);
 
   useEffect(() => {
     void loadData();
@@ -61,10 +67,26 @@ export function VehiclesPage() {
     setOpStatus(v.operational_status);
   }
 
+  const currentYear = new Date().getFullYear();
+
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
     setError(null);
     setSuccess(null);
+    if (year.trim()) {
+      const parsedYear = Number(year);
+      if (!Number.isInteger(parsedYear) || parsedYear < 1950 || parsedYear > currentYear) {
+        setError(`Vehicle year must be between 1950 and ${currentYear}.`);
+        return;
+      }
+    }
+    if (capacityKg.trim()) {
+      const cap = Number(capacityKg);
+      if (!Number.isFinite(cap) || cap <= 0 || cap > 99999999.99) {
+        setError("Capacity must be greater than 0 and at most 99999999.99 kg.");
+        return;
+      }
+    }
     setSubmitting(true);
     try {
       const payload = {
@@ -95,12 +117,15 @@ export function VehiclesPage() {
     if (!window.confirm(`Mark vehicle ${v.registration_number} OUT_OF_SERVICE?`)) return;
     setError(null);
     setSuccess(null);
+    setDeactivatingId(v.id);
     try {
       await deactivateVehicle(v.id);
       setSuccess(`Vehicle ${v.registration_number} marked OUT_OF_SERVICE.`);
       await loadData();
     } catch (err) {
       setError(err instanceof ApiError ? err.detail : "Failed to deactivate vehicle.");
+    } finally {
+      setDeactivatingId(null);
     }
   }
 
@@ -130,7 +155,14 @@ export function VehiclesPage() {
           </div>
           <div className="field">
             <label htmlFor="v-year">Year</label>
-            <input id="v-year" type="number" min={1950} value={year} onChange={(e) => setYear(e.target.value)} />
+            <input
+              id="v-year"
+              type="number"
+              min={1950}
+              max={currentYear}
+              value={year}
+              onChange={(e) => setYear(e.target.value)}
+            />
           </div>
           <div className="field">
             <label htmlFor="v-cap">Capacity (kg)</label>
@@ -171,7 +203,13 @@ export function VehiclesPage() {
       <div className="card">
         <div className="page-header" style={{ marginBottom: 12 }}>
           <h3 style={{ margin: 0 }}>Fleet Vehicles ({vehicles.length})</h3>
-          <select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}>
+          <select
+            value={statusFilter}
+            onChange={(e) => {
+              setSkip(0);
+              setStatusFilter(e.target.value);
+            }}
+          >
             <option value="">All operational statuses</option>
             <option value="ACTIVE">ACTIVE</option>
             <option value="MAINTENANCE">MAINTENANCE</option>
@@ -215,9 +253,10 @@ export function VehiclesPage() {
                           <button
                             type="button"
                             className="btn btn-danger btn-sm"
+                            disabled={deactivatingId === v.id}
                             onClick={() => void handleDeactivate(v)}
                           >
-                            Deactivate
+                            {deactivatingId === v.id ? "Deactivating..." : "Deactivate"}
                           </button>
                         )}
                       </div>
@@ -228,6 +267,12 @@ export function VehiclesPage() {
             </table>
           </div>
         )}
+        <PaginationControls
+          skip={skip}
+          pageSize={PAGE_SIZE}
+          itemCount={vehicles.length}
+          onPageChange={setSkip}
+        />
       </div>
     </div>
   );

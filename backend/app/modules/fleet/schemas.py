@@ -13,6 +13,20 @@ def _normalize_code(value: object) -> object:
     return value
 
 
+def _strip_text(value: object) -> object:
+    if isinstance(value, str):
+        return value.strip()
+    return value
+
+
+def _validate_vehicle_year(value: int | None) -> int | None:
+    if value is not None:
+        current_year = datetime.now(UTC).year
+        if value < 1950 or value > current_year:
+            raise ValueError(f"Year must be between 1950 and {current_year}.")
+    return value
+
+
 class DriverCreateRequest(BaseModel):
     """Payload to create a driver within the authenticated organization."""
 
@@ -22,6 +36,11 @@ class DriverCreateRequest(BaseModel):
     license_expiry_date: date | None = None
     user_id: UUID | None = None
     employment_status: DriverEmploymentStatus = DriverEmploymentStatus.ACTIVE
+
+    @field_validator("full_name", mode="before")
+    @classmethod
+    def strip_full_name(cls, value: object) -> object:
+        return _strip_text(value)
 
     @field_validator("license_number", mode="before")
     @classmethod
@@ -39,10 +58,26 @@ class DriverUpdateRequest(BaseModel):
     user_id: UUID | None = None
     employment_status: DriverEmploymentStatus | None = None
 
+    @field_validator("full_name", mode="before")
+    @classmethod
+    def strip_full_name(cls, value: object) -> object:
+        return _strip_text(value)
+
     @field_validator("license_number", mode="before")
     @classmethod
     def normalize_license(cls, value: object) -> object:
         return _normalize_code(value)
+
+
+class LinkableDriverUserResponse(BaseModel):
+    """Minimal user representation for ADMIN driver-account linking."""
+
+    id: UUID
+    full_name: str
+    email: str
+    is_active: bool
+
+    model_config = ConfigDict(from_attributes=True)
 
 
 class DriverResponse(BaseModel):
@@ -69,7 +104,9 @@ class VehicleCreateRequest(BaseModel):
     make: str | None = Field(default=None, max_length=100)
     model: str | None = Field(default=None, max_length=100)
     year: int | None = None
-    capacity_kg: Decimal | None = Field(default=None, gt=0)
+    capacity_kg: Decimal | None = Field(
+        default=None, gt=0, max_digits=10, decimal_places=2
+    )
     operational_status: VehicleOperationalStatus = VehicleOperationalStatus.ACTIVE
 
     @field_validator("registration_number", mode="before")
@@ -80,11 +117,7 @@ class VehicleCreateRequest(BaseModel):
     @field_validator("year")
     @classmethod
     def validate_year(cls, value: int | None) -> int | None:
-        if value is not None:
-            current_year = datetime.now(UTC).year
-            if value < 1950 or value > current_year:
-                raise ValueError(f"Year must be between 1950 and {current_year}.")
-        return value
+        return _validate_vehicle_year(value)
 
 
 class VehicleUpdateRequest(BaseModel):
@@ -94,7 +127,9 @@ class VehicleUpdateRequest(BaseModel):
     make: str | None = Field(default=None, max_length=100)
     model: str | None = Field(default=None, max_length=100)
     year: int | None = None
-    capacity_kg: Decimal | None = Field(default=None, gt=0)
+    capacity_kg: Decimal | None = Field(
+        default=None, gt=0, max_digits=10, decimal_places=2
+    )
     operational_status: VehicleOperationalStatus | None = None
 
     @field_validator("registration_number", mode="before")
@@ -105,11 +140,7 @@ class VehicleUpdateRequest(BaseModel):
     @field_validator("year")
     @classmethod
     def validate_year(cls, value: int | None) -> int | None:
-        if value is not None:
-            current_year = datetime.now(UTC).year
-            if value < 1950 or value > current_year:
-                raise ValueError(f"Year must be between 1950 and {current_year}.")
-        return value
+        return _validate_vehicle_year(value)
 
 
 class VehicleResponse(BaseModel):

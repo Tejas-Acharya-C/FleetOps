@@ -146,30 +146,35 @@ def create_shipment(
     db.add(shipment)
     try:
         db.flush()
+        _record_event(
+            db,
+            organization_id=organization_id,
+            shipment_id=shipment.id,
+            event_type=ShipmentStatus.CREATED.value,
+            performed_by_user_id=actor_user_id,
+            description="Shipment created.",
+        )
+        record_audit_log(
+            db,
+            organization_id=organization_id,
+            actor_user_id=actor_user_id,
+            action="SHIPMENT_CREATED",
+            resource_type="SHIPMENT",
+            resource_id=shipment.id,
+            metadata={"reference_number": shipment.reference_number},
+        )
+        db.commit()
     except IntegrityError as exc:
         db.rollback()
-        raise ShipmentConflictError(
-            "A shipment with this reference number already exists."
-        ) from exc
-
-    _record_event(
-        db,
-        organization_id=organization_id,
-        shipment_id=shipment.id,
-        event_type=ShipmentStatus.CREATED.value,
-        performed_by_user_id=actor_user_id,
-        description="Shipment created.",
-    )
-    record_audit_log(
-        db,
-        organization_id=organization_id,
-        actor_user_id=actor_user_id,
-        action="SHIPMENT_CREATED",
-        resource_type="SHIPMENT",
-        resource_id=shipment.id,
-        metadata={"reference_number": shipment.reference_number},
-    )
-    db.commit()
+        constraint_name = getattr(getattr(exc.orig, "diag", None), "constraint_name", None)
+        if constraint_name == "uq_shipments_organization_reference_number":
+            raise ShipmentConflictError(
+                "A shipment with this reference number already exists."
+            ) from exc
+        raise
+    except Exception:
+        db.rollback()
+        raise
     db.refresh(shipment)
     return shipment
 
@@ -208,7 +213,7 @@ def list_shipments(
             Shipment.reference_number.ilike(f"%{reference_number.strip().upper()}%")
         )
 
-    stmt = stmt.order_by(Shipment.created_at.asc()).offset(skip).limit(limit)
+    stmt = stmt.order_by(Shipment.created_at.desc(), Shipment.id.desc()).offset(skip).limit(limit)
     return list(db.scalars(stmt).all())
 
 
@@ -271,24 +276,28 @@ def update_shipment(
 
     updates = payload.model_dump(exclude_unset=True)
 
-    if (
-        shipment.status == ShipmentStatus.ASSIGNED
-        and "weight_kg" in updates
-        and updates["weight_kg"] is not None
-    ):
+    if shipment.status == ShipmentStatus.ASSIGNED and "weight_kg" in updates:
+        if updates["weight_kg"] is None:
+            raise ShipmentConflictError(
+                "Cannot clear shipment weight while the shipment is actively assigned."
+            )
         active_assignment = db.scalar(
-            select(Assignment).where(
+            select(Assignment)
+            .where(
                 Assignment.shipment_id == shipment.id,
                 Assignment.organization_id == organization_id,
                 Assignment.released_at.is_(None),
             )
+            .with_for_update()
         )
         if active_assignment is not None:
             vehicle = db.scalar(
-                select(Vehicle).where(
+                select(Vehicle)
+                .where(
                     Vehicle.id == active_assignment.vehicle_id,
                     Vehicle.organization_id == organization_id,
                 )
+                .with_for_update()
             )
             if (
                 vehicle is not None
@@ -351,6 +360,14 @@ def mark_ready_for_dispatch(
         performed_by_user_id=actor_user_id,
         description="Shipment marked ready for dispatch.",
     )
+    record_audit_log(
+        db,
+        organization_id=organization_id,
+        actor_user_id=actor_user_id,
+        action="SHIPMENT_READY_FOR_DISPATCH",
+        resource_type="SHIPMENT",
+        resource_id=shipment.id,
+    )
     db.commit()
     db.refresh(shipment)
     return shipment
@@ -411,6 +428,26 @@ def dispatch_shipment(
         # 4. Validate eligibility
         if driver.employment_status != DriverEmploymentStatus.ACTIVE:
             raise ShipmentConflictError("Driver is not operationally ACTIVE for dispatch.")
+        if driver.user_id is None:
+            raise ShipmentConflictError(
+                "Driver must be linked to an active DRIVER user account before dispatch."
+            )
+        linked_user = db.scalar(
+            select(User)
+            .where(
+                User.id == driver.user_id,
+                User.organization_id == organization_id,
+            )
+            .with_for_update()
+        )
+        if (
+            linked_user is None
+            or not linked_user.is_active
+            or linked_user.role != UserRole.DRIVER
+        ):
+            raise ShipmentConflictError(
+                "Driver's linked user account must be an active DRIVER account."
+            )
         if vehicle.operational_status != VehicleOperationalStatus.ACTIVE:
             raise ShipmentConflictError("Vehicle is not operationally ACTIVE for dispatch.")
 
@@ -736,13 +773,81 @@ def submit_tracking_event(
         if shipment is None:
             raise ShipmentNotFoundError("Shipment not found.")
 
-        # 2. Verify caller has a linked driver profile
-        driver_id = _get_driver_id_for_user(db, organization_id, current_user.id)
-        if driver_id is None:
+        # 2. Verify caller has an active linked driver profile
+        driver = db.scalar(
+            select(Driver)
+            .where(
+                Driver.organization_id == organization_id,
+                Driver.user_id == current_user.id,
+            )
+            .with_for_update()
+        )
+        if driver is None:
             raise ShipmentForbiddenError("No driver profile linked to this user.")
+        if driver.employment_status != DriverEmploymentStatus.ACTIVE:
+            raise ShipmentForbiddenError("Driver profile is not active.")
 
-        # 3. Check idempotency key before checking active assignment so legitimate
-        #    retries of DELIVERED / DELIVERY_FAILED (which release the assignment) replay cleanly.
+        # 3. Verify shipment has an active assignment belonging to this driver,
+        #    or allow idempotent replay of a terminal event (DELIVERED / DELIVERY_FAILED)
+        #    that released this driver's latest assignment when no new assignment exists.
+        active_assignment = db.scalar(
+            select(Assignment)
+            .where(
+                Assignment.shipment_id == shipment.id,
+                Assignment.organization_id == organization_id,
+                Assignment.released_at.is_(None),
+            )
+            .with_for_update()
+        )
+        if active_assignment is not None:
+            if active_assignment.driver_id != driver.id:
+                raise ShipmentForbiddenError(
+                    "You are not the currently assigned driver for this shipment."
+                )
+        else:
+            existing_terminal_event = db.scalar(
+                select(ShipmentEvent).where(
+                    ShipmentEvent.organization_id == organization_id,
+                    ShipmentEvent.shipment_id == shipment.id,
+                    ShipmentEvent.idempotency_key == payload.idempotency_key,
+                )
+            )
+            latest_assignment = db.scalar(
+                select(Assignment)
+                .where(
+                    Assignment.shipment_id == shipment.id,
+                    Assignment.organization_id == organization_id,
+                )
+                .order_by(Assignment.assigned_at.desc(), Assignment.id.desc())
+                .limit(1)
+            )
+            is_terminal_replay = (
+                existing_terminal_event is not None
+                and existing_terminal_event.performed_by_user_id == current_user.id
+                and existing_terminal_event.event_type
+                in (
+                    TrackingEventType.DELIVERED.value,
+                    TrackingEventType.DELIVERY_FAILED.value,
+                )
+                and latest_assignment is not None
+                and latest_assignment.driver_id == driver.id
+                and latest_assignment.release_reason
+                in (
+                    TrackingEventType.DELIVERED.value,
+                    TrackingEventType.DELIVERY_FAILED.value,
+                )
+            )
+            if not is_terminal_replay:
+                raise ShipmentForbiddenError(
+                    "You are not the currently assigned driver for this shipment."
+                )
+            return _resolve_idempotent_replay(
+                existing_terminal_event,
+                current_user_id=current_user.id,
+                payload_hash=payload_hash,
+            )
+
+        # 4. Check idempotency key for this active assignment
         existing_event = db.scalar(
             select(ShipmentEvent).where(
                 ShipmentEvent.organization_id == organization_id,
@@ -755,21 +860,6 @@ def submit_tracking_event(
                 existing_event,
                 current_user_id=current_user.id,
                 payload_hash=payload_hash,
-            )
-
-        # 4. Verify shipment has an active assignment belonging to this driver
-        active_assignment = db.scalar(
-            select(Assignment)
-            .where(
-                Assignment.shipment_id == shipment.id,
-                Assignment.organization_id == organization_id,
-                Assignment.released_at.is_(None),
-            )
-            .with_for_update()
-        )
-        if active_assignment is None or active_assignment.driver_id != driver_id:
-            raise ShipmentForbiddenError(
-                "You are not the currently assigned driver for this shipment."
             )
 
         event_type = payload.event_type

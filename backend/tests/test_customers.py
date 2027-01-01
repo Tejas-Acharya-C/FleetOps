@@ -143,3 +143,30 @@ def test_customer_cross_org_isolation(
         client.delete(f"/api/v1/customers/{b_id}", headers=auth_headers(admin_a)).status_code
         == 404
     )
+
+
+def test_customer_pagination_returns_distinct_pages(
+    client: TestClient, db_session: Session
+) -> None:
+    _, admin = create_org_and_user(
+        db_session, org_name="Org Alpha", email="admin@alpha.com", role=UserRole.ADMIN
+    )
+
+    for idx in range(3):
+        resp = client.post(
+            "/api/v1/customers",
+            headers=auth_headers(admin),
+            json={"company_name": f"Customer {idx + 1}"},
+        )
+        assert resp.status_code == 201
+
+    page1 = client.get("/api/v1/customers?limit=2&skip=0", headers=auth_headers(admin))
+    page2 = client.get("/api/v1/customers?limit=2&skip=2", headers=auth_headers(admin))
+    assert page1.status_code == 200
+    assert page2.status_code == 200
+
+    page1_ids = [c["id"] for c in page1.json()]
+    page2_ids = [c["id"] for c in page2.json()]
+    assert len(page1_ids) == 2
+    assert len(page2_ids) == 1
+    assert set(page1_ids).isdisjoint(set(page2_ids))

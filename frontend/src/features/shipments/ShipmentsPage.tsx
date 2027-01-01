@@ -3,6 +3,7 @@ import { Link } from "react-router-dom";
 import { ApiError } from "../../api/client";
 import { listCustomers } from "../../api/customers";
 import { createShipment, listShipments } from "../../api/shipments";
+import { PaginationControls } from "../../components/ui/PaginationControls";
 import { StatusBadge } from "../../components/ui/StatusBadge";
 import type { Customer, Shipment, ShipmentStatus } from "../../types/api";
 import { useAuth } from "../auth/AuthContext";
@@ -14,6 +15,7 @@ export function ShipmentsPage() {
   const [shipments, setShipments] = useState<Shipment[]>([]);
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [statusFilter, setStatusFilter] = useState("");
+  const [customerFilter, setCustomerFilter] = useState("");
   const [refSearch, setRefSearch] = useState("");
   const [skip, setSkip] = useState(0);
   const [loading, setLoading] = useState(true);
@@ -38,6 +40,7 @@ export function ShipmentsPage() {
         skip,
         limit: PAGE_SIZE,
         status: statusFilter ? (statusFilter as ShipmentStatus) : undefined,
+        customer_id: customerFilter || undefined,
         reference_number: refSearch.trim() || undefined,
       });
       setShipments(list);
@@ -50,7 +53,7 @@ export function ShipmentsPage() {
     } finally {
       setLoading(false);
     }
-  }, [isManager, refSearch, skip, statusFilter]);
+  }, [customerFilter, isManager, refSearch, skip, statusFilter]);
 
   useEffect(() => {
     void loadData();
@@ -181,6 +184,23 @@ export function ShipmentsPage() {
                 setRefSearch(e.target.value);
               }}
             />
+            {isManager && (
+              <select
+                aria-label="Filter by customer"
+                value={customerFilter}
+                onChange={(e) => {
+                  setSkip(0);
+                  setCustomerFilter(e.target.value);
+                }}
+              >
+                <option value="">All customers</option>
+                {customers.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.company_name}
+                  </option>
+                ))}
+              </select>
+            )}
             <select
               value={statusFilter}
               onChange={(e) => {
@@ -243,24 +263,13 @@ export function ShipmentsPage() {
           </div>
         )}
 
-        <div className="actions-row" style={{ marginTop: 12, justifyContent: "flex-end" }}>
-          <button
-            type="button"
-            className="btn btn-secondary btn-sm"
-            disabled={skip === 0}
-            onClick={() => setSkip((v) => Math.max(0, v - PAGE_SIZE))}
-          >
-            Previous
-          </button>
-          <button
-            type="button"
-            className="btn btn-secondary btn-sm"
-            disabled={shipments.length < PAGE_SIZE}
-            onClick={() => setSkip((v) => v + PAGE_SIZE)}
-          >
-            Next
-          </button>
-        </div>
+        <PaginationControls
+          skip={skip}
+          pageSize={PAGE_SIZE}
+          itemCount={shipments.length}
+          onPageChange={setSkip}
+          alignEnd
+        />
       </div>
     </div>
   );

@@ -160,9 +160,9 @@ npm run build
 
 ## API Documentation
 
-When the backend is running, FastAPI exposes OpenAPI endpoints:
-- Swagger UI: `http://localhost:8000/docs` (direct backend) or `http://localhost:8080/api/v1/...` via Nginx
-- Health check: `GET http://localhost:8080/health`
+- **Docker Compose deployment (`http://localhost:8080`):** Nginx serves the React SPA and reverse-proxies `/api/` and `/health` to the internal `backend:8000` container (`GET http://localhost:8080/health`). Backend port `8000` and Swagger UI (`/docs`) are intentionally not exposed publicly by Docker Compose.
+- **Local backend development (`uvicorn app.main:app --reload`):** FastAPI Swagger UI is available at `http://localhost:8000/docs`.
+- **Production configuration:** When `APP_ENV` is not `development`/`test`, `JWT_SECRET_KEY` must be set to a strong non-default secret of at least 32 characters (startup fails otherwise).
 
 ## Engineering Decisions
 

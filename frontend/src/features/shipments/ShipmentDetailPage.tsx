@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { Link, useParams } from "react-router-dom";
 import { ApiError } from "../../api/client";
+import { listExceptions } from "../../api/exceptions";
 import {
   cancelShipment,
   getShipment,
@@ -17,6 +18,7 @@ import type {
   Assignment,
   Shipment,
   ShipmentEvent,
+  ShipmentException,
   ShipmentStatus,
   TrackingEventType,
 } from "../../types/api";
@@ -43,6 +45,11 @@ export function ShipmentDetailPage() {
   const [shipment, setShipment] = useState<Shipment | null>(null);
   const [assignments, setAssignments] = useState<Assignment[]>([]);
   const [events, setEvents] = useState<ShipmentEvent[]>([]);
+  const [shipmentExceptions, setShipmentExceptions] = useState<ShipmentException[]>([]);
+  const [terminalResult, setTerminalResult] = useState<{
+    eventType: "DELIVERED" | "DELIVERY_FAILED";
+    referenceNumber: string;
+  } | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
@@ -72,14 +79,16 @@ export function ShipmentDetailPage() {
     setLoading(true);
     setError(null);
     try {
-      const [s, a, ev] = await Promise.all([
+      const [s, a, ev, exList] = await Promise.all([
         getShipment(shipmentId),
         listShipmentAssignments(shipmentId),
         listShipmentEvents(shipmentId),
+        isManager ? listExceptions({ shipment_id: shipmentId, limit: 100 }) : Promise.resolve([]),
       ]);
       setShipment(s);
       setAssignments(a);
       setEvents(ev);
+      setShipmentExceptions(exList);
       setEditOrigin(s.origin_address);
       setEditDest(s.destination_address);
       setEditWeight(s.weight_kg ?? "");
@@ -94,7 +103,7 @@ export function ShipmentDetailPage() {
     } finally {
       setLoading(false);
     }
-  }, [shipmentId]);
+  }, [isManager, shipmentId]);
 
   useEffect(() => {
     void loadAll();
@@ -162,7 +171,10 @@ export function ShipmentDetailPage() {
       setPendingTracking(submission);
     }
 
-    await runAction(async () => {
+    setError(null);
+    setSuccess(null);
+    setBusy(true);
+    try {
       await submitTracking(shipment.id, {
         event_type: submission.eventType,
         event_timestamp: submission.eventTimestamp,
@@ -171,11 +183,51 @@ export function ShipmentDetailPage() {
       });
       setPendingTracking(null);
       setTrackingDesc("");
-    }, `Recorded ${trackingType} update.`);
+      if (
+        (submission.eventType === "DELIVERED" ||
+          submission.eventType === "DELIVERY_FAILED") &&
+        !isManager
+      ) {
+        setTerminalResult({
+          eventType: submission.eventType,
+          referenceNumber: shipment.reference_number,
+        });
+        setShipment(null);
+        setAssignments([]);
+        setEvents([]);
+      } else {
+        setSuccess(`Recorded ${submission.eventType} update.`);
+        await loadAll();
+      }
+    } catch (err) {
+      setError(err instanceof ApiError ? err.detail : "Operation failed.");
+    } finally {
+      setBusy(false);
+    }
   }
 
   if (loading) {
     return <div className="card">Loading shipment...</div>;
+  }
+
+  if (terminalResult) {
+    return (
+      <div className="card">
+        <div className="alert alert-success">
+          Recorded {terminalResult.eventType} for shipment{" "}
+          <span className="mono">{terminalResult.referenceNumber}</span>. Your active assignment has
+          been released.
+        </div>
+        <div className="actions-row" style={{ marginTop: 14 }}>
+          <Link to="/shipments" className="btn btn-primary">
+            Back to My Shipments
+          </Link>
+          <Link to="/dashboard" className="btn btn-secondary">
+            Go to Dashboard
+          </Link>
+        </div>
+      </div>
+    );
   }
 
   if (!shipment) {
@@ -267,21 +319,31 @@ export function ShipmentDetailPage() {
                 Release Assignment
               </button>
             )}
-            {shipment.status === "DELIVERY_FAILED" && (
-              <button
-                type="button"
-                className="btn btn-primary"
-                disabled={busy}
-                onClick={() =>
-                  void runAction(
-                    () => retryShipment(shipment.id),
-                    "Shipment returned to READY_FOR_DISPATCH for retry.",
-                  )
-                }
-              >
-                Retry Shipment
-              </button>
-            )}
+            {shipment.status === "DELIVERY_FAILED" && (() => {
+              const hasOpenException = shipmentExceptions.some((ex) => ex.status === "OPEN");
+              return (
+                <>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    disabled={busy || hasOpenException}
+                    onClick={() =>
+                      void runAction(
+                        () => retryShipment(shipment.id),
+                        "Shipment returned to READY_FOR_DISPATCH for retry.",
+                      )
+                    }
+                  >
+                    Retry Shipment
+                  </button>
+                  {hasOpenException && (
+                    <Link to="/exceptions" className="btn btn-secondary">
+                      Resolve Open Exception First
+                    </Link>
+                  )}
+                </>
+              );
+            })()}
             {["CREATED", "READY_FOR_DISPATCH", "ASSIGNED"].includes(shipment.status) && (
               <button
                 type="button"

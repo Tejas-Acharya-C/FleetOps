@@ -259,7 +259,16 @@ def test_audit_log_rolls_back_when_business_transaction_fails(
         db_session, org_name="RB Org", email="admin@rb.com", role=UserRole.ADMIN
     )
     cust = client.post("/api/v1/customers", headers=auth_headers(admin), json={"company_name": "C"}).json()
-    drv = client.post("/api/v1/drivers", headers=auth_headers(admin), json={"full_name": "D", "license_number": "DL-RB"}).json()
+    drv_u = client.post(
+        "/api/v1/users",
+        headers=auth_headers(admin),
+        json={"full_name": "D User", "email": "d_rb@rb.com", "password": "Password123!", "role": "DRIVER"},
+    ).json()
+    drv = client.post(
+        "/api/v1/drivers",
+        headers=auth_headers(admin),
+        json={"full_name": "D", "license_number": "DL-RB", "user_id": drv_u["id"]},
+    ).json()
     veh = client.post("/api/v1/vehicles", headers=auth_headers(admin), json={"registration_number": "V-RB"}).json()
     shp = client.post(
         "/api/v1/shipments",

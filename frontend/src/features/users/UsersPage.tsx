@@ -1,13 +1,17 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { ApiError } from "../../api/client";
 import { createUser, deactivateUser, listUsers } from "../../api/users";
+import { PaginationControls } from "../../components/ui/PaginationControls";
 import { StatusBadge } from "../../components/ui/StatusBadge";
 import type { User, UserRole } from "../../types/api";
 import { useAuth } from "../auth/AuthContext";
 
+const PAGE_SIZE = 20;
+
 export function UsersPage() {
   const { user: currentUser } = useAuth();
   const [users, setUsers] = useState<User[]>([]);
+  const [skip, setSkip] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
@@ -16,19 +20,20 @@ export function UsersPage() {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [role, setRole] = useState<UserRole>("DISPATCHER");
+  const [deactivatingId, setDeactivatingId] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
   const loadUsers = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
-      setUsers(await listUsers());
+      setUsers(await listUsers(PAGE_SIZE, skip));
     } catch (err) {
       setError(err instanceof ApiError ? err.detail : "Failed to load users.");
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [skip]);
 
   useEffect(() => {
     void loadUsers();
@@ -57,12 +62,15 @@ export function UsersPage() {
     if (!window.confirm(`Deactivate user ${target.email}?`)) return;
     setError(null);
     setSuccess(null);
+    setDeactivatingId(target.id);
     try {
       await deactivateUser(target.id);
       setSuccess(`Deactivated ${target.email}.`);
       await loadUsers();
     } catch (err) {
       setError(err instanceof ApiError ? err.detail : "Failed to deactivate user.");
+    } finally {
+      setDeactivatingId(null);
     }
   }
 
@@ -147,9 +155,10 @@ export function UsersPage() {
                         <button
                           type="button"
                           className="btn btn-danger btn-sm"
+                          disabled={deactivatingId === u.id}
                           onClick={() => void handleDeactivate(u)}
                         >
-                          Deactivate
+                          {deactivatingId === u.id ? "Deactivating..." : "Deactivate"}
                         </button>
                       ) : (
                         <span className="muted">{u.id === currentUser?.id ? "Current user" : "—"}</span>
@@ -161,6 +170,12 @@ export function UsersPage() {
             </table>
           </div>
         )}
+        <PaginationControls
+          skip={skip}
+          pageSize={PAGE_SIZE}
+          itemCount={users.length}
+          onPageChange={setSkip}
+        />
       </div>
     </div>
   );
