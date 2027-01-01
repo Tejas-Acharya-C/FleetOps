@@ -9,7 +9,7 @@ FleetOps is a multi-organization logistics and fleet operations platform for sma
 - **Fleet and Customer Management:** Organization-scoped CRUD and soft deactivation for drivers, vehicles, and customers, keeping driver employment status and vehicle operational status separate from dispatch availability.
 - **Shipments and Dispatch:** Lifecycle management (`CREATED` to `DELIVERED`, plus `DELIVERY_FAILED` and `CANCELLED`), atomic driver/vehicle assignment using `SELECT ... FOR UPDATE` and PostgreSQL partial unique indexes, and preserved assignment history.
 - **Tracking and Delivery Operations:** Driver-submitted tracking milestones with separate `event_timestamp` and server `received_at`, SHA-256 payload-normalized idempotency, delayed-event handling without status regression, failed-delivery exception creation and resolution, and explicit shipment retry.
-- **Audit History:** Transactional, append-only `audit_logs` across 22 authentication and operational mutations with recursive metadata sanitization and filterable read endpoints.
+- **Audit History:** Transactional, append-only `audit_logs` across authentication and operational mutations with recursive metadata sanitization and filterable read endpoints.
 
 ## Technology Stack
 
@@ -42,7 +42,7 @@ FleetOps/
 │   ├── src/
 │   │   ├── api/              # Typed HTTP client and endpoint modules
 │   │   ├── app/              # App shell and role-guarded React Router routes
-│   │   ├── components/       # Shared layout and status badge components
+│   │   ├── components/       # Shared layout, status badge, and pagination components
 │   │   ├── features/         # Role-based operational screens
 │   │   └── test/             # Vitest + React Testing Library tests
 │   ├── Dockerfile
@@ -167,8 +167,8 @@ npm run build
 ## Engineering Decisions
 
 - **Organization Isolation:** Authenticated requests derive `organization_id` and `role` from PostgreSQL via `get_current_user`; client-supplied organization IDs are ignored, cross-organization lookups return `404`, and composite foreign keys enforce tenant boundaries at the database level.
-- **Dispatch Transactions and Concurrency:** Dispatch locks `Shipment`, `Driver`, and `Vehicle` rows in consistent order with `SELECT ... FOR UPDATE` and relies on PostgreSQL partial unique indexes (`WHERE released_at IS NULL`) to guarantee at most one active assignment per shipment, driver, and vehicle.
-- **Tracking Idempotency:** Driver tracking requests require an `idempotency_key` hashed alongside normalized `(shipment_id, event_type, event_timestamp_utc, description)` using SHA-256 and enforced by a partial unique index on `shipment_events`. The frontend preserves the pending key and timestamp across network-error retries.
+- **Dispatch Transactions and Concurrency:** Dispatch locks `Shipment`, `Driver`, `Vehicle`, and linked `User` rows in consistent order (`SELECT ... FOR UPDATE`) and relies on PostgreSQL partial unique indexes (`WHERE released_at IS NULL`) to guarantee at most one active assignment per shipment, driver, and vehicle.
+- **Tracking Idempotency:** Driver tracking requests require an `idempotency_key` hashed alongside normalized `(shipment_id, event_type, event_timestamp_utc, description)` using SHA-256 and enforced by a partial unique index on `shipment_events`. Terminal events (`DELIVERED`, `DELIVERY_FAILED`) can be safely replayed by the completing driver when no new assignment exists; the frontend preserves the pending key and timestamp across network-error retries.
 - **Separated Histories:** Current shipment status (`shipments.status`), operational event timeline (`shipment_events`), driver/vehicle assignment history (`assignments`), and security/mutation accountability (`audit_logs`) are stored in separate tables.
 
 ## Current Limitations
@@ -176,3 +176,4 @@ npm run build
 - Dashboard summary metrics aggregate up to the latest 100 records per resource rather than using a dedicated server-side count endpoint.
 - Audit log metadata is rendered inline in the audit table rather than via a separate detail view calling `GET /api/v1/audit-logs/{audit_log_id}`.
 - `email-validator` rejects special-use TLDs such as `.local` and `.test` on user and login emails; use standard domains (or `.example` for templates).
+- Automated browser end-to-end tests and load tests have not been run; frontend behavior is verified via Vitest (`jsdom` with mocked `fetch`) and Nginx HTTP checks.

@@ -67,7 +67,18 @@ Implemented `shipments`, `assignments`, and `shipment_events` models, lifecycle 
 Extended `shipment_events` with `idempotency_key` and `payload_hash`, added `exceptions` table, implemented idempotent driver tracking, delayed historical event handling, delivery completion, failed delivery, exception resolution, and explicit retry.
 
 ### Phase 6 — Audit, Testing and Backend Hardening *(Complete)*
-Added `audit_logs` table, transactional `record_audit_log` across all 22 operations, recursive metadata sanitization, append-only `/api/v1/audit-logs` API, global `SQLAlchemyError` 500 handler, and full regression test coverage.
+Added `audit_logs` table, transactional `record_audit_log` across authentication and operational mutations, recursive metadata sanitization, append-only `/api/v1/audit-logs` API, global `SQLAlchemyError` 500 handler, and full regression test coverage.
 
 ### Phase 7 — Frontend and Deployment *(Complete)*
 Added `GET /api/v1/auth/me`, built the React + TypeScript SPA under `frontend/`, configured multi-stage Dockerfiles and Nginx reverse proxy in `docker-compose.yml`, and verified the full stack.
+
+## 7. Implementation Refinements
+
+The seven-phase roadmap and ten-table schema were delivered without scope expansion. During hardening and release verification, the following refinements were added:
+
+- **Active-assignment protection:** Drivers, vehicles, and linked driver user accounts with an active assignment (`released_at IS NULL`) cannot be deactivated or have `user_id` unlinked/replaced (`409`) until the assignment is released or completed.
+- **Driver-account linking controls:** `user_id` linking and unlinking are restricted to `ADMIN` (`403` for `DISPATCHER`), supported by `GET /api/v1/drivers/linkable-users`.
+- **Dispatch & update invariants:** `dispatch_shipment` also locks the linked `User` row (`Shipment → Driver → Vehicle → User`) and verifies active `DRIVER` status; `PATCH /api/v1/shipments/{id}` blocks clearing `weight_kg` and checks vehicle capacity while `ASSIGNED`.
+- **Terminal tracking replay:** `submit_tracking_event` permits safe idempotent replay of `DELIVERED` and `DELIVERY_FAILED` by the completing driver when no new assignment exists, while rejecting other drivers or reassigned shipments (`403`).
+- **Error classification & config hardening:** `create_shipment` translates only `uq_shipments_organization_reference_number` `IntegrityError` violations to `409`; non-dev environments reject default/short JWT secrets on startup.
+- **Frontend reliability:** Added `ExceptionsPage` lookup for referenced shipments beyond the initial 100, per-row in-flight action disabling, shared `PaginationControls`, and explicit labeling of the dashboard's latest-100-record summaries.
